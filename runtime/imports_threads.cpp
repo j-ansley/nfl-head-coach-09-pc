@@ -52,6 +52,40 @@ std::atomic<uint64_t> g_nextTid{ 1 };
 std::vector<std::shared_ptr<KObject>> g_allThreads;
 thread_local uint32_t t_tls[256] = { 0 };           // KeTls* slots, per thread
 std::atomic<uint32_t> g_tlsNext{ 1 };
+
+// Stacks and PCRs of exited guest threads (g_dispMu). GuestAlloc never frees and the guest heap is only ~21 MiB
+// (the game claims the rest of the 512 MiB as physical memory), while the game starts a new 256 KiB-stack thread
+// for every talking-head video: without reuse the heap runs out after ~80 of them (issue #4).
+std::multimap<uint32_t, uint32_t> g_freeStacks;    // size -> base
+std::vector<uint32_t> g_freePcrs;
+
+uint32_t TakeStack(uint32_t& size)
+{
+    auto it = g_freeStacks.lower_bound(size);
+    if (it == g_freeStacks.end()) return GuestAlloc(size, 0x1000);
+    size = it->first;
+    uint32_t base = it->second;
+    g_freeStacks.erase(it);
+    memset(g_base + base, 0, size);
+    return base;
+}
+
+uint32_t TakePcr()
+{
+    if (g_freePcrs.empty()) return GuestAlloc(0x1000, 0x1000);
+    uint32_t pcr = g_freePcrs.back();
+    g_freePcrs.pop_back();
+    memset(g_base + pcr, 0, 0x1000);
+    return pcr;
+}
+
+void RecycleThreadMemory(KThread& th)
+{
+    if (th.stackBase) g_freeStacks.emplace(th.stackSize, th.stackBase);
+    if (th.pcr) g_freePcrs.push_back(th.pcr);
+    th.stackBase = 0;
+    th.pcr = 0;
+}
 } // namespace
 
 // ---- object plumbing (callers hold g_dispMu unless noted) ---------------
@@ -273,19 +307,33 @@ void ThreadMain(std::shared_ptr<KObject> self)
         th.finished = true;
         self->signaled = true;
         MirrorHeader(self);
+        RecycleThreadMemory(th);   // no guest code runs on this thread any more
     }
     g_dispCv.notify_all();
 }
 
+// nullptr when guest memory is exhausted: a thread with no object, stack or PCR corrupts low guest memory, and one
+// whose object is at address 0 never reads as exited to code polling it (the issue #4 freeze).
 std::shared_ptr<KObject> MakeThreadObject(uint32_t startAddr, uint32_t param, uint32_t xapi,
                                           uint32_t stackSize, bool suspended)
 {
-    auto o = NewObject(T_Thread);
     auto th = std::make_shared<KThread>();
-    th->startAddr = startAddr; th->param = param; th->xapiStartup = xapi;
     th->stackSize = stackSize ? ((stackSize + 0xFFF) & ~0xFFFu) : 0x40000; // default 256 KiB
-    th->stackBase = GuestAlloc(th->stackSize, 0x1000);
-    th->pcr       = GuestAlloc(0x1000, 0x1000);
+    th->stackBase = TakeStack(th->stackSize);
+    th->pcr       = TakePcr();
+    if (!th->stackBase || !th->pcr)
+    {
+        RecycleThreadMemory(*th);
+        return nullptr;
+    }
+    auto o = NewObject(T_Thread);
+    if (!o->guest)
+    {
+        g_byGuest.erase(0);
+        RecycleThreadMemory(*th);
+        return nullptr;
+    }
+    th->startAddr = startAddr; th->param = param; th->xapiStartup = xapi;
     th->tid       = g_nextTid.fetch_add(1);
     th->suspendCount = suspended ? 1 : 0;
     th->ctx = new PPCContext(); // aligned new honors alignas(0x40)
@@ -545,6 +593,14 @@ PPC_FUNC(__imp__ExCreateThread)
     {
         std::lock_guard<std::mutex> lk(g_dispMu);
         o = MakeThreadObject(start, param, xapi, stackSize, suspended);
+        if (!o)
+        {
+            fprintf(stderr, "[kernel] ExCreateThread: entry=0x%08X stack=%u: out of guest memory, failing the call\n",
+                    start, stackSize);
+            if (pHandle) GStore32(pHandle, 0);
+            ctx.r3.u64 = STATUS_NO_MEMORY;
+            return;
+        }
         o->thread->cpu = CpuFromAffinityMask(flags >> 24);   // XThread: processor mask in bits 24..31
         h = NewHandle(o);
         if (pHandle) GStore32(pHandle, h);
