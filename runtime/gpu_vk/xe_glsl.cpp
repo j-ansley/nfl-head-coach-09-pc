@@ -238,6 +238,14 @@ layout(set = 0, binding = 8) uniform usampler2DArray utexCube[32];
 layout(constant_id = 0) const uint kTexKindsLo = 0u;   // slots 0-15
 layout(constant_id = 1) const uint kTexKindsHi = 0u;   // slots 16-31
 uint xeKind(int slot) { return slot < 16 ? (kTexKindsLo >> (2 * slot)) & 3u : (kTexKindsHi >> (2 * (slot - 16))) & 3u; }
+// A stacked texture's layer for a 3D fetch, -1 = the border colour. Vulkan clamps array layers, but the console honours
+// the fetch's z clamp mode: the jersey numbers ask for a layer outside the stack to leave a digit blank.
+float xeStackLayer(float fz, float n, uint cz)
+{
+    if (cz == 7u && fz < 0.0) fz = -fz - 1.0;   // mirror once, then the border
+    if ((cz == 6u || cz == 7u) && (fz < 0.0 || fz > n - 1.0)) return -1.0;
+    return clamp(fz, 0.0, n - 1.0);
+}
 
 // Xenos multiply: 0 * anything (inf, NaN) = 0.
 float xmul(float a, float b) { precise float m = a * b; return (a != 0.0 && b != 0.0) ? m : 0.0; }
@@ -766,10 +774,10 @@ vec4 xeSample(int slot, vec3 c, bool unnorm, vec2 ofs, uint filt, bool lodOn, fl
         bool volLinear = (vol == 3u ? d4 & 1u : vol) == 1u;
         if (volLinear) w = w - 0.5;
         float fl = floor(w);
-        vec4 a = xeSample2D(slot, 3u, int(clamp(fl, 0.0, n - 1.0)), c, unnorm, ofs, filt, lodOn, ibias, gm, gh, gv, rl);
+        vec4 a = xeSample2D(slot, 3u, int(xeStackLayer(fl, n, cz)), c, unnorm, ofs, filt, lodOn, ibias, gm, gh, gv, rl);
         if (!volLinear) return a;
         precise float f = w - fl;
-        vec4 b = xeSample2D(slot, 3u, int(clamp(fl + 1.0, 0.0, n - 1.0)), c, unnorm, ofs, filt, lodOn, ibias, gm, gh, gv, rl);
+        vec4 b = xeSample2D(slot, 3u, int(xeStackLayer(fl + 1.0, n, cz)), c, unnorm, ofs, filt, lodOn, ibias, gm, gh, gv, rl);
         precise vec4 o = a + (b - a) * f;
         return o;
     }
@@ -1195,6 +1203,7 @@ struct Emitter
                 return;
             }
             Line("vec4 f;");
+            Line("bool border = false;");
             Line("uint kind = xeKind(" + sl + ");");
             Line("if (kind == 1u) {   // 3D: level 0, magnification filter (sampler)");
             Line("    vec3 uvw = sc;");
@@ -1204,8 +1213,8 @@ struct Emitter
             Line("    vec2 uv = kind == 2u ? sc.xy - 1.0 : sc.xy;");
             Line("    float face = sc.z >= 0.0 ? min(5.0, floor(sc.z)) : 0.0;");
             if (Bits(in[2], 14, 2) == 2)
-                Line(std::string("    if (kind == 3u) face = clamp(floor(sc.z") + (unnorm ? "" : " * D.texSize[" + sl + "].w") + "), 0.0, D.texSize[" +
-                     sl + "].w - 1.0);");
+                Line(std::string("    if (kind == 3u) { face = xeStackLayer(floor(sc.z") + (unnorm ? "" : " * D.texSize[" + sl + "].w") +
+                     "), D.texSize[" + sl + "].w, (D.fetch[" + sl + " * 6] >> 16) & 7u); border = face < 0.0; face = max(face, 0.0); }");
             else
                 Line("    if (kind == 3u) face = 0.0;");
             if (unnorm) Line("    uv /= D.texSize[" + sl + "].xy;");
@@ -1231,6 +1240,7 @@ struct Emitter
                      "], uv, xeRegLod + " + bias + ");");
             else
                 Line("    f = kind >= 2u ? textureLod(texCube[" + sl + "], vec3(uv, face), 0.0) : textureLod(tex2d[" + sl + "], uv, 0.0);");
+            Line("    if (border) f = (D.fetch[" + sl + " * 6 + 5] & 3u) == 1u ? vec4(1.0) : vec4(0.0);");
             Line("}");
             StoreFetch(dst, dstRel, dswz, "f");
         }
